@@ -45,6 +45,10 @@ CLOCK_SKEW_MARGIN_SECONDS = 60
 # gate can go unanswered-but-recoverable.
 CACHE_WINDOW_SECONDS = 12 * 3600
 
+# How often a gate that is just waiting says so in the log. Without it a three-hour wait is
+# three hours of silence, indistinguishable from a hung process.
+HEARTBEAT_SECONDS = 30 * 60
+
 
 def _encode_header(value: str) -> bytes:
     """ntfy titles/actions carry emoji; http.client refuses non-latin1 str headers, so send raw UTF-8 bytes."""
@@ -306,7 +310,7 @@ class Cursor:
         self.value = event.get("id") or int(event.get("time", time.time())) + 1
 
 
-def poll_topic(config, topic_key, timeout_seconds=POLL_SECONDS, since=None):
+def poll_topic(config, topic_key, timeout_seconds=POLL_SECONDS, since=None, deadline=None, on_idle=None):
     """One bounded long-poll against an ntfy topic. Returns the first message event seen as a
     dict (`message`, `id`, `time`, ...), or None if the window closes with nothing new.
 
@@ -325,6 +329,12 @@ def poll_topic(config, topic_key, timeout_seconds=POLL_SECONDS, since=None):
     from "no message yet" for hours - which is exactly how an earlier since="now" bug
     here went undetected until tested directly: ntfy's 400 was swallowed by a
     too-broad except clause.
+
+    `deadline` (a time.monotonic() value) is enforced here, on every line the server sends,
+    keepalives included. timeout_seconds is only a read timeout, and a keepalive resets it,
+    so a connection that stays healthy never times out: the caller's own deadline check
+    between polls was therefore never reached, and Gate 2's three-hour window ran 3h17m.
+    `on_idle` is called on each line, for heartbeat logging.
     """
     ntfy = config["ntfy"]
     topic = ntfy[topic_key]
@@ -334,6 +344,10 @@ def poll_topic(config, topic_key, timeout_seconds=POLL_SECONDS, since=None):
         with requests.get(url, params=params, stream=True, timeout=timeout_seconds) as response:
             response.raise_for_status()
             for line in response.iter_lines():
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                if on_idle:
+                    on_idle()
                 if not line:
                     continue
                 event = json.loads(line)
@@ -381,10 +395,19 @@ def await_decision(config, timeout_seconds, valid_bodies, logger=None, confirmat
     log = logger or _DEFAULT_LOGGER
     cursor = cursor if cursor is not None else Cursor()
     deadline = time.monotonic() + timeout_seconds
+    next_beat = time.monotonic() + HEARTBEAT_SECONDS
+
+    def heartbeat():
+        nonlocal next_beat
+        now = time.monotonic()
+        if now >= next_beat:
+            log.info("still waiting for a tap, %.0f min left in this window", max(0.0, deadline - now) / 60)
+            next_beat = now + HEARTBEAT_SECONDS
+
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
-        event = poll_topic(config, "approve_topic",
-                           timeout_seconds=min(POLL_SECONDS, remaining), since=cursor.value)
+        event = poll_topic(config, "approve_topic", timeout_seconds=min(POLL_SECONDS, remaining),
+                           since=cursor.value, deadline=deadline, on_idle=heartbeat)
         if not event:
             continue
         cursor.advance(event)

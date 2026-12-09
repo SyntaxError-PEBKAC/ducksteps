@@ -98,6 +98,19 @@ quotes, doubled spaces and em dashes typed into the browser are normalized on th
 out, and the corrected text is written back to the release before it is published, so the
 public page and the changelog stay identical.
 
+When the published scripts changed since the last release, the draft ends its notes with
+a **⚙️ Release pipeline changes** list, built from the commit subjects in this automation
+repo that touch a file synced to `Automation/`. `claude -p` rewrites them into 1-3 bullets
+in the same voice as the summary, merging related commits and dropping internal ones. The
+rewrite is checked before use: only bullets, at most 3, each short, no CVEs, and no number
+that isn't in a subject. If it fails a check, the call fails, or the model calls every
+change internal, the draft lists the raw subjects instead. The checks catch the obvious
+inventions, not all of them, so read the bullets against the subjects (they are in the
+DRAFT log) before approving. Only commits count: uncommitted changes still get
+published but are not listed (the DRAFT log warns about them), so commit before a build.
+The starting point is the automation commit recorded at the last PUBLISH (153.8.0 recorded
+none, so its first use falls back to that release's finish time).
+
 The Gate 2 notification has three buttons:
 
 | Button | What it does |
@@ -132,6 +145,40 @@ python orchestrator.py --publish-now  # skips the gate; publishes the draft as i
 Use `--publish-now` when you have already finished editing the draft and just want the
 rest of the pipeline to run. It refuses to do anything unless `PUBLISH` is genuinely the
 next phase, so it can't be used to waive a gate somewhere it doesn't belong.
+
+### Tags and releases are immutable
+
+Releases are immutable and a tag ruleset forbids updating, deleting or force-pushing tags,
+so nothing here ever moves a tag, and there is no hand recovery that does. What `PUBLISH`
+does about it:
+
+- It asks `origin` where the tag is, never the local ref. A tag already at HEAD, or at an
+  ancestor of HEAD (an earlier commit of the same release), is accepted and logged.
+- A tag on `origin` at any other commit halts the run with both SHAs and changes nothing.
+  Find out what that commit is before doing anything; the fix is almost never to retag,
+  it is to ship the next version.
+- The branch is pushed on every run, so a commit made by a run that died before pushing is
+  not left behind.
+- If the release is already public when `--resume` or `--publish-now` starts, `PUBLISH`
+  skips Gate 2 and the docs commit and only finishes the bookkeeping (VT baseline and the
+  published notification).
+
+Notes on a published release stay editable on GitHub, but nothing re-syncs
+`Docs/Changelog.md` afterwards; fix that by hand in the docs repo if it matters.
+
+### What the gates check on the way
+
+- **DRAFT, before upload:** every artifact is re-hashed against the SHA512 recorded at `HASH`
+  and the SHA256 VirusTotal scanned. A mismatch halts before anything is uploaded.
+- **DRAFT, access:** `git push --dry-run` and `gh auth status` run first, with git and Git
+  Credential Manager told not to prompt. A stale login fails here, before the Gate 2 wait,
+  and never as a hidden prompt.
+- **DRAFT, after upload:** each asset's GitHub-computed SHA256 is compared with the local
+  file. A mismatch halts before Gate 2 is asked, leaving a private draft: delete it on
+  GitHub, then `--resume`. A draft that reports no digest only logs a warning.
+- **After publish:** `gh release verify <tag>` is run and logged. It never fails the run.
+- **Waiting:** a gate's window is now enforced to the minute, and the log says "still waiting
+  for a tap" every 30 minutes.
 
 ### Seeing what you changed
 
@@ -191,6 +238,52 @@ supposed to listen for 12 hours still gets killed at whatever limit was register
 At the old 10-minute limit it would send the notification and then die long before you
 answered it.
 
+## VirusTotal API key
+
+`vt.py` reads the key from Windows Credential Manager (target `ducksteps-vt`), and falls
+back to the `VT_API_KEY` user environment variable only if no credential is stored. Store it
+once, in a normal PowerShell window. `cmdkey` prompts for the value, so the key never lands
+in shell history:
+
+```powershell
+cmdkey /generic:ducksteps-vt /user:vt /pass
+```
+
+Then remove the old variable, because a user-level variable is copied into every process
+the orchestrator starts (every `mach build` and the browser under test):
+
+```powershell
+[Environment]::SetEnvironmentVariable('VT_API_KEY', $null, 'User')
+```
+
+Credential Manager is still readable by any process running as you, so this limits where the
+key travels; it is not a vault. To rotate it, run the `cmdkey` line again.
+
+## Claude sign-in for `claude -p`
+
+The release title and summary, the failure triage, and the VirusTotal false-positive drafts
+all shell out to `claude -p`. None of them is fatal: if the call fails, the notes go to Gate 2
+without a title and summary and you write them there. But the failure only shows up 13 hours
+into a build, so keep the sign-in working ahead of time.
+
+The CLI's interactive sign-in can expire between releases and fail to refresh in a headless
+run (153.8.0 hit `OAuth session expired and could not be refreshed`). For the scheduled runs,
+use a long-lived token instead. `claude setup-token` signs you in through the browser and
+prints the token; copy it, then store it at the `cmdkey` prompt:
+
+```powershell
+claude setup-token
+```
+
+```powershell
+cmdkey /generic:ducksteps-claude /user:claude /pass
+```
+
+`common.run_claude_p` passes it to `claude -p` as `CLAUDE_CODE_OAUTH_TOKEN`, for that one
+process only. With no credential stored, the CLI's own sign-in is used (`claude auth login`
+to renew it). The token uses your Claude plan, the same as interactive use. To rotate it, run
+both lines again; to stop using it, `cmdkey /delete:ducksteps-claude`.
+
 ## Checking on things
 
 ```powershell
@@ -201,6 +294,13 @@ Get-ScheduledTaskInfo -TaskName "ducksteps orchestrator"
 
 `logs/` in the automation directory has the real record of what each run actually did;
 Task Scheduler's own "Last Run Result" only tells you the process exit code.
+
+The clobber, build and package steps each write `<variant>-<step>-<version>.log` as they
+go, so a step that hangs leaves a log ending where it stopped. If a step runs past its time
+limit (10 minutes for clobber and package, `variant_hours` for the build), the orchestrator
+kills it and everything it started, adds a `[orchestrator] ... exceeded` line to that log,
+and exits. Fix the cause and `--resume`. The failed attempt's log is kept beside the new
+one as `<variant>-<step>-<version>.previous.log`.
 
 ## Removing everything
 

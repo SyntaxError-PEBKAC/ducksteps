@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.header import decode_header
 
+import common
+
 _FORMAT_PATCH_PREFIX = re.compile(r"^\[PATCH[^\]]*\]\s*")
 
 # Mozilla's own commit-workflow conventions (Bug NNNNN, No bug, r=/a= approval tags). Rebasing
@@ -17,6 +19,9 @@ _FORMAT_PATCH_PREFIX = re.compile(r"^\[PATCH[^\]]*\]\s*")
 # patch stack; this is a defensive second pass to drop what slips through.
 _UPSTREAM_COMMIT_PATTERN = re.compile(r"^(Bug\s+\d+|No\s+[Bb]ug|Backed out|Merge)\b", re.IGNORECASE)
 _UPSTREAM_APPROVAL_TAG = re.compile(r"\br=\w+|\ba=\w+")
+
+
+SECURITY_DOC_URL = "https://github.com/SyntaxError-PEBKAC/ducksteps/blob/main/Docs/Security.md"
 
 
 def _looks_like_upstream_commit(subject: str) -> bool:
@@ -45,6 +50,15 @@ class ReleaseData:
     # between two ESR lines" feed, so this content is curated per migration rather than
     # invented by the script.
     extra_sections: list = field(default_factory=list)
+    # Commit subjects from the automation repo since the last shipped release, oldest first.
+    # Rendered as their own section after the security content: they change how a release
+    # is built and published, not the browser, so they never go in ducksteps_changes or the
+    # claude -p summary (which would then stop calling a pure upstream sync one).
+    automation_changes: list = field(default_factory=list)  # [str]
+    automation_url: str = ""
+    # claude -p's rewrite of automation_changes (_draft_pipeline_bullets): bullets to render
+    # instead of the raw subjects, or None to render the raw subjects.
+    automation_bullets: list | None = None
 
 
 def _run_git(args, cwd, logger=None, timeout=60):
@@ -190,6 +204,121 @@ def _parse_title_summary(text):
     return title, summary
 
 
+def get_automation_changes(automation_dir, sync_globs, since_commit=None, since_time=None,
+                           logger=None) -> list:
+    """Subjects of automation-repo commits since the last shipped release, oldest first.
+
+    Only commits touching a file the publish step copies to the public Automation/ folder
+    count (top-level files matching sync_globs), so a commit to anything that never leaves
+    this machine is not announced. The range starts at since_commit, the automation HEAD
+    recorded when the last release was published. Releases from before that was recorded
+    have only since_time (last_shipped.finished_at), used as a fallback. With neither, this
+    returns nothing rather than announce the repo's whole history.
+    """
+    pathspecs = [f":(glob){g}" for g in sync_globs]
+    base = ["log", "--no-merges", "--reverse", "--format=%s"]
+    output = None
+    if since_commit:
+        output = _run_git([*base, f"{since_commit}..HEAD", "--", *pathspecs], automation_dir, logger=logger)
+        if output is None and logger:
+            logger.warning("automation commit %s not found; falling back to the last ship time", since_commit)
+    if output is None and since_time:
+        output = _run_git([*base, f"--since={since_time}", "HEAD", "--", *pathspecs], automation_dir, logger=logger)
+    if output is None:
+        if logger:
+            logger.warning("no automation commit or ship time to compare against; not listing pipeline changes")
+        return []
+
+    dirty = _run_git(["status", "--porcelain", "--", *pathspecs], automation_dir, logger=logger)
+    if dirty and dirty.strip() and logger:
+        logger.warning("automation has uncommitted changes that will be published but are not "
+                       "listed in the notes:\n%s", dirty.rstrip())
+
+    subjects = [line.strip() for line in output.splitlines() if line.strip()]
+    if logger:
+        logger.info("automation_changes: %d commit(s) since the last release%s", len(subjects),
+                    "".join(f"\n  - {s}" for s in subjects))
+    return subjects
+
+
+_VOICE = (
+    "Voice: casual maker/devlog voice, playful, blunt, self-aware, minimal hype, occasional "
+    "mild self-deprecation. Not corporate, not hypey, not apologetic."
+)
+
+_MAX_PIPELINE_BULLETS = 3
+_MAX_PIPELINE_BULLET_CHARS = 220
+_NUMBER = re.compile(r"\d+(?:\.\d+)*")
+
+
+def _parse_pipeline_bullets(text, subjects):
+    """Check claude -p's rewrite of the pipeline list. Returns the bullets (without "- "),
+    [] if the model answered NONE (nothing a downloader would notice), or None to fall back
+    to the raw subjects.
+
+    Mechanical guards against an invented change, since the prompt alone cannot promise
+    one: only "- " lines, 1-3 of them, each short, no CVE talk, and no number that is not
+    already in one of the subjects (a made-up "10 minutes" or "2x faster" is the most
+    likely kind of invention, and the cheapest to catch).
+    """
+    if text is None:
+        return None
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    if len(lines) == 1 and lines[0].strip(".").upper() == "NONE":
+        return []
+    allowed_numbers = {n for s in subjects for n in _NUMBER.findall(s)}
+    bullets = []
+    for line in lines:
+        if not line.startswith(("- ", "* ")):
+            return None
+        bullet = line[2:].strip()
+        if (not bullet or len(bullet) > _MAX_PIPELINE_BULLET_CHARS
+                or "CVE" in bullet.upper()
+                or any(n not in allowed_numbers for n in _NUMBER.findall(bullet))):
+            return None
+        bullets.append(bullet)
+    if not 1 <= len(bullets) <= _MAX_PIPELINE_BULLETS:
+        return None
+    return bullets
+
+
+def _draft_pipeline_bullets(subjects, logger=None):
+    """Judgment site 4: claude -p rewrites the automation commit subjects into 1-3 bullets
+    for someone downloading ducksteps. It may only reword, merge and drop the subjects it is
+    given. Returns bullets, or None - on any failure, a failed check, or a NONE answer
+    (every change internal) - and the caller then renders the raw subjects, so the section
+    is never lost and nothing is hidden from review at Gate 2."""
+    if not subjects:
+        return None
+    listed = "\n".join(f"- {s}" for s in subjects)
+    prompt = (
+        "You are writing part of the release notes for ducksteps, a custom Firefox ESR build "
+        "for AMD Zen5, maintained by one person as a side project. Its release pipeline (the "
+        "scripts that build, check and publish each release) changed since the last release. "
+        "These are the commit subjects, oldest first:\n\n"
+        f"{listed}\n\n"
+        f"{_VOICE}\n\n"
+        f"Rewrite them as 1 to {_MAX_PIPELINE_BULLETS} short bullets for someone who downloads "
+        "ducksteps. Merge related commits. Lead with what matters to them, such as how releases "
+        "are verified, published or kept trustworthy. Drop commits that only touch internal "
+        "docs, logging or tooling nobody outside would notice.\n\n"
+        "Rules: only reword, merge or drop the commits above. Do not add any change, detail, "
+        "benefit, number, file name or feature that is not in them. No CVEs, no marketing.\n\n"
+        "Respond with only the bullets, one per line, each starting with \"- \". If none of "
+        "the commits would matter to someone downloading ducksteps, respond with only: NONE"
+    )
+    bullets = _parse_pipeline_bullets(
+        common.run_claude_p(prompt, "pipeline-changes rewrite", logger=logger), subjects)
+    if bullets == []:
+        if logger:
+            logger.info("pipeline-changes rewrite judged every change internal; "
+                        "the draft lists the raw commit subjects")
+        return None
+    if bullets is None and logger:
+        logger.warning("pipeline-changes rewrite unusable; the draft lists the raw commit subjects")
+    return bullets
+
+
 def _draft_title_and_summary(cves, ducksteps_changes, previous_titles, feature_headlines=None, logger=None):
     """Judgment site 3: claude -p writes ONLY the title and summary paragraph. Everything else
     in ReleaseData is derived from the YAML/artifacts - the model never sees or produces a CVE ID."""
@@ -256,8 +385,7 @@ def _draft_title_and_summary(cves, ducksteps_changes, previous_titles, feature_h
     prompt = (
         "You are writing the title and summary paragraph for a ducksteps release. ducksteps is "
         "a custom Firefox ESR build for AMD Zen5, maintained by one person as a side project.\n\n"
-        "Voice: casual maker/devlog voice, playful, blunt, self-aware, minimal hype, occasional "
-        "mild self-deprecation. Not corporate, not hypey, not apologetic.\n\n"
+        f"{_VOICE}\n\n"
         f"This release: {counts_text} CVEs addressed. ducksteps-side changes this round: {changes_text}.\n"
         f"{features_block}\n"
         f"Previous release titles, for tone reference:\n{previous_text}\n\n"
@@ -269,24 +397,15 @@ def _draft_title_and_summary(cves, ducksteps_changes, previous_titles, feature_h
         "SUMMARY: <paragraph>"
     )
 
-    try:
-        result = subprocess.run(
-            ["claude", "-p", prompt], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=120,
-        )
-        if result.returncode != 0:
-            if logger:
-                logger.warning("claude -p title/summary draft failed: %s", result.stderr.strip())
-            return None, None
-        return _parse_title_summary(result.stdout)
-    except (subprocess.SubprocessError, OSError) as exc:
-        if logger:
-            logger.warning("could not invoke claude -p for title/summary: %s", exc)
+    output = common.run_claude_p(prompt, "title/summary draft", logger=logger)
+    if output is None:
         return None, None
+    return _parse_title_summary(output)
 
 
 def build_release_data(*, version, esr_version, advisory, ducksteps_changes, artifacts, previous_titles,
-                       extra_sections=None, feature_headlines=None, logger=None) -> ReleaseData:
+                       extra_sections=None, feature_headlines=None, automation_changes=None,
+                       automation_url="", logger=None) -> ReleaseData:
     title, summary = _draft_title_and_summary(
         advisory.cves, ducksteps_changes, previous_titles,
         feature_headlines=feature_headlines, logger=logger,
@@ -294,6 +413,9 @@ def build_release_data(*, version, esr_version, advisory, ducksteps_changes, art
     now = datetime.now(timezone.utc)
     return ReleaseData(
         extra_sections=list(extra_sections or []),
+        automation_changes=list(automation_changes or []),
+        automation_url=automation_url,
+        automation_bullets=_draft_pipeline_bullets(automation_changes or [], logger=logger),
         version=version,
         esr_version=esr_version,
         mfsa_number=advisory.mfsa_number,
@@ -319,7 +441,10 @@ def _upstream_sync_lines(data: ReleaseData) -> list:
         lines.extend(data.ducksteps_changes)
     else:
         lines.append("")
-        lines.append("Pure upstream sync; no ducksteps-side changes this round.")
+        # "ducksteps-side" would contradict a pipeline section further down; that one
+        # changes how the release was made, not the browser.
+        what = "browser" if data.automation_changes else "ducksteps-side"
+        lines.append(f"Pure upstream sync; no {what} changes this round.")
     return lines
 
 
@@ -330,6 +455,20 @@ def _extra_sections(data: ReleaseData) -> list:
         lines.append("")
         lines.extend(section["body"])
         lines.append("")
+    return lines
+
+
+def _automation_section(data: ReleaseData) -> list:
+    """claude -p's rewrite when it passed its checks, else the raw commit subjects, one
+    bullet each - a starting point to edit at Gate 2 either way, like the rest of the
+    draft. Empty only when nothing in the published scripts changed."""
+    if not data.automation_changes:
+        return []
+    bullets = data.automation_bullets or data.automation_changes
+    where = f" ([Automation/]({data.automation_url}))" if data.automation_url else ""
+    lines = [f"⚙️ Release pipeline changes{where}:", ""]
+    lines.extend(f"- {bullet}" for bullet in bullets)
+    lines.append("")
     return lines
 
 
@@ -358,6 +497,7 @@ def render_release_notes(data: ReleaseData) -> str:
     lines = _upstream_sync_lines(data) + [""]
     lines.extend(_extra_sections(data))  # features first: on a migration that is the story
     lines.extend(_security_paragraph(data))
+    lines.extend(_automation_section(data))
 
     lines.append("---")
     lines.append("")
@@ -370,13 +510,18 @@ def render_release_notes(data: ReleaseData) -> str:
 
     lines.append("---")
     lines.append("")
-    lines.append("🚨 VirusTotal Results:")
+    lines.append("🔎 VirusTotal Results:")
     lines.append("")
     for artifact in data.artifacts:
         # blank line between each entry - confirmed against Tim's real published 140.13.0
         # release body, which has one; the SHA512 section above already matched this.
         lines.append(f"[{artifact['name']}]({artifact['vt_url']})")
         lines.append("")
+
+    # Below the VirusTotal list on purpose: changelog_entry_from_release keeps only what is
+    # above the SHA512 marker, so a bullet down here reaches the release page and never
+    # Docs/Changelog.md, where it would repeat in every entry.
+    lines.append(f"- How to verify your download, and how to report a problem: [Docs/Security.md]({SECURITY_DOC_URL})")
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -390,4 +535,5 @@ def render_changelog_entry(data: ReleaseData) -> str:
     lines.append("")
     lines.extend(_extra_sections(data))
     lines.extend(_security_paragraph(data))
+    lines.extend(_automation_section(data))
     return "\n".join(lines).rstrip() + "\n"

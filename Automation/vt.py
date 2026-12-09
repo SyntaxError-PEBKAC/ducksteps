@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import requests
+
+import common
 
 VT_BASE = "https://www.virustotal.com/api/v3"
 LARGE_FILE_THRESHOLD_BYTES = 32 * 1024 * 1024
@@ -50,11 +51,36 @@ class TokenBucket:
             time.sleep(self._calls[0] + self.per_seconds - now)
 
 
+# Where the key lives. Windows Credential Manager rather than an environment variable: a
+# user-level variable is copied into every process the orchestrator starts, which includes
+# every `mach build` and the browser under test. The credential is only read here, by name.
+# Store it once, at a prompt so it never lands in shell history:
+#     cmdkey /generic:ducksteps-vt /user:vt /pass
+VT_CREDENTIAL_TARGET = "ducksteps-vt"
+
+
+def _read_credential(target: str) -> str | None:
+    """The generic credential stored under `target`, or None if there is none (or not Windows)."""
+    try:
+        return common.read_credential(target)
+    except common.CredentialError as exc:
+        raise VTError(str(exc)) from exc
+
+
 def _api_key() -> str:
+    key = _read_credential(VT_CREDENTIAL_TARGET)
+    if key:
+        return key
+    # Fallback for a machine that has not been migrated yet. Remove the variable once the
+    # credential is stored, or the key is still copied into every child process.
     key = os.environ.get("VT_API_KEY")
-    if not key:
-        raise VTError("VT_API_KEY is not set in the environment")
-    return key
+    if key:
+        return key
+    raise VTError(
+        f"no VirusTotal API key found. Store it once with: "
+        f"cmdkey /generic:{VT_CREDENTIAL_TARGET} /user:vt /pass   "
+        f"(it prompts for the key). VT_API_KEY in the environment is the legacy fallback."
+    )
 
 
 def _headers() -> dict:
@@ -235,17 +261,4 @@ def draft_fp_submissions(detections, artifact_name, logger=None) -> str | None:
         f"heuristic (PGO-optimized clang-cl build, custom NSIS packaging), and a request for "
         f"reclassification. Keep it factual, no marketing language."
     )
-    try:
-        result = subprocess.run(
-            ["claude", "-p", prompt], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=120,
-        )
-        if result.returncode != 0:
-            if logger:
-                logger.warning("claude -p FP-draft failed: %s", result.stderr.strip())
-            return None
-        return result.stdout.strip()
-    except (subprocess.SubprocessError, OSError) as exc:
-        if logger:
-            logger.warning("could not invoke claude -p for FP drafting: %s", exc)
-        return None
+    return common.run_claude_p(prompt, "FP draft", logger=logger)

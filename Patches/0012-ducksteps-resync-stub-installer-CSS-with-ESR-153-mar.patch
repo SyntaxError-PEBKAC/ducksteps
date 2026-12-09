@@ -1,4 +1,4 @@
-From ed11205f5175762a3c3d302c3ddab94a72e130c7 Mon Sep 17 00:00:00 2001
+From e2a95974f48baba42507c95b11fdf1e86ed291a4 Mon Sep 17 00:00:00 2001
 From: Tim <107831991+SyntaxError-PEBKAC@users.noreply.github.com>
 Date: Fri, 14 Aug 2026 19:54:25 -0700
 Subject: [PATCH 12/23] ducksteps: resync stub installer CSS with ESR 153

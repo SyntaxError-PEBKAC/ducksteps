@@ -1,4 +1,4 @@
-From 6a5a1e9ec66d758edc8ae8be6144998c841edfb8 Mon Sep 17 00:00:00 2001
+From 9a8eaa8bba30a4b1f9863dd2bb1a8f33bdaccf50 Mon Sep 17 00:00:00 2001
 From: Tim <107831991+SyntaxError-PEBKAC@users.noreply.github.com>
 Date: Fri, 14 Aug 2026 19:38:14 -0700
 Subject: [PATCH 11/23] ducksteps: fix About dialog wordmark overlap on ESR 153

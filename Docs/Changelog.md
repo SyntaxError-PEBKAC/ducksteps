@@ -4,6 +4,18 @@ All releases of ducksteps. Newest first.
 
 ---
 
+## [153.9.0] (9/December/2026)
+
+⛐ It's the "Nothing but upstream, honest" release!
+
+🔄 Updated to Firefox ESR 153.9.0.
+
+🛡️ Addressed 103 CVEs from [Mozilla Foundation Security Advisory 2026-138](https://www.mozilla.org/en-US/security/advisories/mfsa2026-138/) (December 08, 2026): 66 high, 25 moderate, and 12 low severity. Mozilla did the heavy lifting this round... I rebuilt it and kept the hashes honest.
+
+⚙️ Behind the scenes ([Automation/](https://github.com/SyntaxError-PEBKAC/ducksteps/tree/main/Automation)): the pipeline got paranoid (in a good way!). Before I'm even asked to publish, it re-checks every file against the hashes below, then compares each one with GitHub's own fingerprint of the upload. One mismatched byte and the whole release stops dead. So what you download is EXACTLY what VirusTotal scanned. It also errors out now instead of hanging forever... which I tested the hard way. I slept through a smoke-test approval, and three hours in, it gave up politely instead of waiting for the heat death of the universe. 😁
+
+---
+
 ## [153.8.0] (25/November/2026)
 
 ⛐ It's the "Ding! Fresh Duck" release!

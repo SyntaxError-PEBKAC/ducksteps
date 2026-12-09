@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from fnmatch import fnmatch
@@ -98,10 +99,21 @@ def sync_automation(repo_dir, automation_dir, logger=None) -> list:
     return synced
 
 
+def _git_env() -> dict:
+    """Environment for every git call: fail rather than prompt.
+
+    The orchestrator runs unattended, often at the end of a multi-hour gate wait. A credential
+    prompt there (git's own terminal prompt, or a Git Credential Manager window) would sit
+    until the timeout with nobody to answer it. GCM_INTERACTIVE=0 is GCM's documented switch
+    for exactly this; GIT_TERMINAL_PROMPT=0 is git's.
+    """
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "0"}
+
+
 def _run_git(args, cwd, logger=None, timeout=120):
     result = subprocess.run(
         ["git", *args], cwd=cwd, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=timeout,
+        encoding="utf-8", errors="replace", timeout=timeout, env=_git_env(),
     )
     if result.returncode != 0:
         message = f"git {' '.join(args)} failed in {cwd}: {result.stderr.strip()}"
@@ -285,7 +297,65 @@ def prepend_changelog(repo_dir, changelog_entry_text, logger=None) -> Path:
 
 # --- 6-7. Commit, push, tag ---
 
+def check_remote_access(repo_dir, logger=None) -> None:
+    """Prove that pushing and the GitHub CLI will work, before anything is waited on or written.
+
+    Credentials are first used at PUBLISH, after a Gate 2 tap that can be hours away, so a
+    stale token would otherwise surface exactly when it is most annoying. `git push
+    --dry-run` has to authenticate against receive-pack to answer, but transfers and changes
+    nothing; `gh auth status` covers the release calls. Raises PublishError, never prompts.
+    """
+    try:
+        _run_git(["push", "--dry-run"], repo_dir, logger=logger, timeout=60)
+        _run_gh(["auth", "status"], timeout=30, logger=logger)
+    except (PublishError, subprocess.TimeoutExpired) as exc:
+        raise PublishError(
+            f"GitHub access check failed ({exc}). If it is the credentials, sign in again (Git "
+            f"Credential Manager for git, `gh auth login` for gh); if the network is down, wait. "
+            f"Then re-run with --resume."
+        ) from exc
+    if logger:
+        logger.info("GitHub access checked: git push (dry run) and gh auth both work")
+
+
+def _git_rc(args, cwd, timeout=60):
+    """(returncode, stdout) for a git call whose failure is an answer, not an error."""
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout, env=_git_env(),
+    )
+    return result.returncode, result.stdout.strip()
+
+
+def _remote_tag_commit(repo_dir, version, logger=None):
+    """The commit `version` points at on origin, or None if origin has no such tag.
+
+    Asks origin rather than trusting the local ref: a local tag is exactly what a failed
+    push leaves behind, and treating it as proof the tag is published is how a rejected
+    push turned into a release attached to a stale commit.
+    """
+    ref = f"refs/tags/{version}"
+    output = _run_git(["ls-remote", "--tags", "origin", ref, f"{ref}^{{}}"], repo_dir, logger=logger)
+    plain = peeled = None
+    for line in output.splitlines():
+        sha, _, name = line.partition("	")
+        if name == f"{ref}^{{}}":
+            peeled = sha
+        elif name == ref:
+            plain = sha
+    # An annotated tag lists the tag object first and the commit under ^{}; a lightweight
+    # tag lists the commit directly.
+    return peeled or plain
+
+
 def commit_push_tag(repo_dir, version, logger=None) -> None:
+    """Commit, push the branch, then make sure origin has `version` pointing at our commit.
+
+    Release tags are immutable now (a tag ruleset forbids updating, deleting and force
+    pushing them, and a published release locks its tag), so this never moves one. It
+    creates a missing tag, accepts one that is already right, and otherwise stops with
+    both commits named so a human decides, instead of force-pushing into a rejection.
+    """
     repo_dir = Path(repo_dir)
     _run_git(["add", "-A"], repo_dir, logger=logger)
 
@@ -295,36 +365,52 @@ def commit_push_tag(repo_dir, version, logger=None) -> None:
             logger.warning("nothing to commit in %s for %s - proceeding to tag anyway", repo_dir, version)
     else:
         _run_git(["commit", "-m", f"Release {version}"], repo_dir, logger=logger)
-        _run_git(["push"], repo_dir, logger=logger)
+    # Always, not only after a commit: a plain push is a no-op when origin is current, and
+    # it is what lands a commit that an earlier, failed run made locally but never pushed.
+    _run_git(["push"], repo_dir, logger=logger)
 
-    # Idempotent tagging. A plain `git tag <v>` fails outright when the tag exists, which
-    # a resumed PUBLISH would hit every time. Move the tag only when it actually points
-    # somewhere else, so the common no-op case never force-pushes anything.
     head = _run_git(["rev-parse", "HEAD"], repo_dir, logger=logger).strip()
-    tagged = subprocess.run(
-        ["git", "rev-list", "-n", "1", version], cwd=repo_dir, capture_output=True,
-        text=True, encoding="utf-8", errors="replace", timeout=30,
-    )
-    existing = tagged.stdout.strip() if tagged.returncode == 0 else None
+    remote = _remote_tag_commit(repo_dir, version, logger=logger)
 
-    if existing == head:
+    if remote == head:
         if logger:
-            logger.info("tag %s already points at %s, nothing to do", version, head[:12])
+            logger.info("tag %s already points at %s on origin, nothing to do", version, head[:12])
         return
 
+    if remote:
+        # The tag is already public at another commit and cannot be moved. If that commit is
+        # an ancestor of HEAD it is an earlier commit of this same release (a failed run
+        # tagged it, then a docs edit moved HEAD on), so the release attaches to it and the
+        # newer commit simply ships on the branch. Anything else is not ours to guess at.
+        rc, _ = _git_rc(["merge-base", "--is-ancestor", remote, head], repo_dir)
+        if rc == 0:
+            if logger:
+                logger.warning(
+                    "tag %s is already on origin at %s, an ancestor of HEAD %s. Tags cannot be "
+                    "moved, so the release will attach to that commit.",
+                    version, remote[:12], head[:12])
+            return
+        message = (f"tag {version} exists on origin at {remote[:12]}, which is not an ancestor of "
+                   f"HEAD {head[:12]}. Release tags are immutable and are never moved. Check "
+                   f"what that commit is before deciding; nothing was changed.")
+        if logger:
+            logger.error(message)
+        raise PublishError(message)
+
+    # Origin has no such tag. A leftover local one may point anywhere, and it was never
+    # public, so replacing it is safe.
+    rc, local = _git_rc(["rev-list", "-n", "1", version], repo_dir)
+    if rc == 0 and local:
+        if logger:
+            logger.warning("replacing local-only tag %s (at %s) with one at %s",
+                           version, local[:12], head[:12])
+        _run_git(["tag", "-d", version], repo_dir, logger=logger)
     # -m explicitly: tag.gpgsign=true (see Docs, all release tags are SSH-signed) forces
     # annotation, and an annotated tag with no message opens $EDITOR. Unattended, there is
     # no editor to open, and git fails outright with "fatal: no tag message?" - confirmed
     # directly during 153.2.0's manual recovery. Passing -m sidesteps needing an editor at all.
-    message = f"Release {version}"
-    if existing:
-        if logger:
-            logger.warning("tag %s points at %s, moving it to %s", version, existing[:12], head[:12])
-        _run_git(["tag", "-f", "-m", message, version], repo_dir, logger=logger)
-        _run_git(["push", "-f", "origin", version], repo_dir, logger=logger)
-    else:
-        _run_git(["tag", "-m", message, version], repo_dir, logger=logger)
-        _run_git(["push", "origin", version], repo_dir, logger=logger)
+    _run_git(["tag", "-m", f"Release {version}", version], repo_dir, logger=logger)
+    _run_git(["push", "origin", version], repo_dir, logger=logger)
     if logger:
         logger.info("committed, pushed, and tagged %s in %s", version, repo_dir)
 
@@ -367,6 +453,13 @@ def publish_release(repo_slug, version, release_id=None, discussion_category=Non
     if release_id is None:
         raise PublishError(f"cannot find the draft for {version} in {repo_slug} to publish")
 
+    # Already public (a resume after a run that published but failed afterwards): a published
+    # release is immutable, so there is nothing left to PATCH and trying would only fail.
+    if release_is_public(repo_slug, version, release_id, logger=logger):
+        if logger:
+            logger.info("release %s is already published, not touching it", version)
+        return
+
     args = ["api", "-X", "PATCH", f"repos/{repo_slug}/releases/{release_id}",
             "-F", "draft=false", "-f", f"tag_name={version}"]
     if discussion_category:
@@ -404,6 +497,61 @@ def publish_release(repo_slug, version, release_id=None, discussion_category=Non
             "enabled and the category name matches exactly",
             version, discussion_category,
         )
+
+
+def release_is_public(repo_slug, version, release_id=None, logger=None) -> bool:
+    """True if the release for `version` exists, is not a draft, and carries that tag.
+
+    Never raises: a lookup failure answers False, so the normal path runs and fails (or
+    succeeds) on its own terms instead of this check halting a build over a bookkeeping call.
+    """
+    try:
+        if release_id is None:
+            release_id = find_release_id(repo_slug, version, logger=logger)
+        if release_id is None:
+            return False
+        data = json.loads(_run_gh(["api", f"repos/{repo_slug}/releases/{release_id}"], logger=logger))
+    except (PublishError, ValueError, subprocess.TimeoutExpired) as exc:
+        if logger:
+            logger.warning("could not tell whether %s is already published (%s)", version, exc)
+        return False
+    return not data.get("draft") and data.get("tag_name") == version
+
+
+def fetch_asset_digests(repo_slug, release_id, logger=None) -> dict:
+    """{asset name: digest string or None} as GitHub holds them, e.g. "sha256:<hex>".
+
+    The digest is computed by GitHub from the bytes it received, which is what makes it a
+    check on the upload rather than on our own copy of the file.
+    """
+    data = json.loads(_run_gh(["api", f"repos/{repo_slug}/releases/{release_id}"], logger=logger))
+    return {asset["name"]: asset.get("digest") for asset in data.get("assets", [])}
+
+
+def verify_release_attestation(repo_slug, version, logger=None) -> None:
+    """Run `gh release verify` on the published release and log what it said.
+
+    Log-only by design: the attestation is generated by GitHub after the publish and can lag
+    it, and the release is already public and immutable by now, so there is nothing a failure
+    here could undo. It must never raise.
+    """
+    try:
+        result = subprocess.run(
+            ["gh", "release", "verify", version, "--repo", repo_slug],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+        )
+        detail = " | ".join(
+            line.strip() for line in f"{result.stdout}\n{result.stderr}".splitlines() if line.strip())[:400]
+        if not logger:
+            return
+        if result.returncode == 0:
+            logger.info("gh release verify %s: OK. %s", version, detail)
+        else:
+            logger.warning("gh release verify %s did not pass (exit %d, may not be attested yet): %s",
+                           version, result.returncode, detail)
+    except Exception as exc:  # noqa: BLE001 - informational step, see docstring
+        if logger:
+            logger.warning("gh release verify %s could not run: %s", version, exc)
 
 
 def recent_release_titles(repo_slug, limit=2, logger=None) -> list:

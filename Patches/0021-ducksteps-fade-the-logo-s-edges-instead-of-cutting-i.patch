@@ -1,4 +1,4 @@
-From c590fd45961d8590ef85178e75582c4550c6a925 Mon Sep 17 00:00:00 2001
+From 29050f4ac0d8fd7765e4d56fae67a540e1722585 Mon Sep 17 00:00:00 2001
 From: Tim <107831991+SyntaxError-PEBKAC@users.noreply.github.com>
 Date: Mon, 31 Aug 2026 15:06:49 -0700
 Subject: [PATCH 21/23] ducksteps: fade the logo's edges instead of cutting it

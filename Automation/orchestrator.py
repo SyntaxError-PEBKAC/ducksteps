@@ -124,11 +124,48 @@ def retry_transient(fn, logger, max_attempts=5, base_delay=2):
             time.sleep(delay)
 
 
+def _kill_tree(proc):
+    """Kill proc and everything it started.
+
+    proc.kill() on Windows ends only the direct child. A shell script's children (mozmake,
+    python, 7z, makensis) keep running, and keep holding the stdout pipe open. 153.8.0's
+    ZEN5_PACKAGE hit this: package.sh passed its 600s timeout, bash was killed, and
+    subprocess.run then waited with no limit for the pipe to close - the phase failed
+    almost two hours after it started, with no log, since the log was only written on
+    completion. taskkill /T walks the tree from proc's PID, which works because the
+    parent (bash, mach) is still alive and waiting on its children when the timeout hits.
+    """
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=60)
+        except (subprocess.SubprocessError, OSError):
+            pass
+    try:
+        proc.kill()  # no-op if taskkill already got it; the only kill off Windows
+    except OSError:
+        pass
+    proc.wait(timeout=30)
+
+
+def _keep_previous_log(log_path):
+    """A re-run (--resume, or a retry) reuses the same log name. Keep the attempt before
+    it as <name>.previous.log instead of overwriting it, so the run that failed is still
+    there to read after the one that worked."""
+    if log_path.exists():
+        log_path.replace(log_path.with_name(log_path.stem + ".previous" + log_path.suffix))
+
+
 def run_streamed(cmd, cwd, env, log_path, timeout_seconds, description):
     """Runs cmd, tee-ing stdout+stderr to log_path as it arrives (not buffered to the end -
-    a multi-hour mach build can produce many MB of output). Returns (returncode, last_200_lines).
+    a multi-hour mach build can produce many MB of output, and a hang should leave a log
+    that shows where it stopped). Returns (returncode, last_200_lines).
+
+    On timeout, kills the whole process tree and raises TimeoutError at once: no waiting
+    on a pipe that a surviving grandchild still holds open.
     """
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    _keep_previous_log(log_path)
     tail = deque(maxlen=200)
     q = queue.Queue()
 
@@ -154,9 +191,12 @@ def run_streamed(cmd, cwd, env, log_path, timeout_seconds, description):
         while True:
             remaining = timeout_seconds - (time.monotonic() - start)
             if remaining <= 0:
-                proc.kill()
-                proc.wait(timeout=30)
-                raise TimeoutError(f"{description} exceeded {timeout_seconds}s, killed")
+                _kill_tree(proc)
+                log_file.write(f"\n[orchestrator] {description} exceeded {timeout_seconds}s; "
+                               f"killed its process tree\n")
+                log_file.flush()
+                raise TimeoutError(f"{description} exceeded {timeout_seconds}s, killed "
+                                   f"(output so far: {log_path})")
             try:
                 line = q.get(timeout=min(remaining, 5))
             except queue.Empty:
@@ -671,15 +711,15 @@ def package(ctx, variant):
     # zen5 one. Had the installer lookup not failed, this would have shipped zen5 binaries
     # labelled Legacy - the two variants differ only in -march, so nothing downstream
     # (size, smoke test, even VirusTotal) would have looked wrong.
-    result = subprocess.run(
+    # run_streamed rather than subprocess.run(capture_output=True): see _kill_tree for the
+    # two-hour hang that the buffered version turned a 600s timeout into.
+    returncode, tail = run_streamed(
         [ctx.config["msys"]["bash"], str(ctx.source_dir / "package.sh"), str(objdir)],
-        cwd=ctx.source_dir, env=_mozconfig_env(ctx, variant), capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=PACKAGE_TIMEOUT_SECONDS,
+        ctx.source_dir, _mozconfig_env(ctx, variant), log_path, PACKAGE_TIMEOUT_SECONDS,
+        f"{variant} package.sh",
     )
-    output = result.stdout + result.stderr
-    log_path.write_text(output, encoding="utf-8")
-    if result.returncode != 0:
-        raise BuildFailedError(f"package.sh failed for {variant}", log_path, output.splitlines()[-200:])
+    if returncode != 0:
+        raise BuildFailedError(f"package.sh failed for {variant}", log_path, tail)
 
 
 # Artifact name infixes, e.g. ducksteps.153.1.0.AVX512.Setup.exe.
@@ -989,6 +1029,12 @@ def phase_advisory(ctx):
         allow_no_advisory=version in ctx.config.get("advisory", {}).get("no_security_versions", ()),
     )
     changes = render.get_ducksteps_changes(ctx.source_dir, repo_dir, tag, version, logger=ctx.logger)
+    last_shipped = ctx.state.get("last_shipped") or {}
+    automation_changes = render.get_automation_changes(
+        common.AUTOMATION_DIR, publish._AUTOMATION_SYNC_GLOBS,
+        since_commit=last_shipped.get("automation_commit"),
+        since_time=last_shipped.get("finished_at"), logger=ctx.logger,
+    )
 
     # Iterate VARIANTS, never ctx.build["artifacts"].items(). save_state writes with
     # sort_keys=True, so that dict comes back from JSON alphabetically ordered as
@@ -1013,6 +1059,8 @@ def phase_advisory(ctx):
     data = render.build_release_data(
         version=version, esr_version=f"{version}esr", advisory=adv,
         ducksteps_changes=changes, artifacts=artifacts, previous_titles=previous_titles,
+        automation_changes=automation_changes,
+        automation_url=f"https://github.com/{ctx.config['publish']['repo_slug']}/tree/main/Automation",
         logger=ctx.logger,
     )
     # Sweep freshly rendered output too, not just historical documents. The em dash ban is
@@ -1028,6 +1076,86 @@ def phase_advisory(ctx):
     ctx.build["release_title"] = f'⛐ It\'s the "{data.title}" release!'
 
 
+def _hash_file(path):
+    """(sha256, sha512) hex digests of one file, read once."""
+    sha256, sha512 = hashlib.sha256(), hashlib.sha512()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            sha256.update(chunk)
+            sha512.update(chunk)
+    return sha256.hexdigest(), sha512.hexdigest()
+
+
+def _release_artifacts(ctx):
+    """[(variant, kind, path, recorded sha256 or None, recorded sha512 or None)] in upload order."""
+    rows = []
+    for variant in VARIANTS:
+        paths = ctx.build["artifacts"][variant]
+        for kind in ("setup_exe", "standalone_7z"):
+            vt = ctx.build.get("vt_results", {}).get(variant, {}).get(kind, {})
+            rows.append((variant, kind, paths[kind], vt.get("sha256"), paths.get(f"{kind}_sha512")))
+    return rows
+
+
+def verify_artifacts_unchanged(ctx):
+    """Re-hash every artifact right before upload and halt if it is not what was hashed.
+
+    HASH and VIRUSTOTAL recorded these digests, and the release notes print them, but
+    nothing looked at the files again before they were uploaded. Anything that touched an
+    artifact in between (a repack, a disk fault, a stray process) would ship under hashes
+    that describe a different file.
+    """
+    bad = []
+    for variant, kind, path, want256, want512 in _release_artifacts(ctx):
+        got256, got512 = _hash_file(path)
+        if want512 and got512 != want512:
+            bad.append(f"{Path(path).name}: sha512 is {got512[:16]}..., recorded {want512[:16]}...")
+        if want256 and got256 != want256:
+            bad.append(f"{Path(path).name}: sha256 is {got256[:16]}..., VirusTotal scanned {want256[:16]}...")
+        if not want256:
+            ctx.logger.warning("no recorded sha256 for %s %s, only the sha512 was checked", variant, kind)
+    if bad:
+        raise OrchestratorError(
+            "artifacts changed since they were hashed, nothing was uploaded: " + "; ".join(bad))
+    ctx.logger.info("all artifacts match their recorded hashes before upload")
+
+
+def verify_uploaded_assets(ctx, repo_slug):
+    """Compare GitHub's own sha256 for each uploaded draft asset with the local file's.
+
+    Halts BEFORE Gate 2 is asked, so nobody is invited to publish a corrupted upload. A draft
+    that does not report a digest is warned about, not failed: that is a gap in what GitHub
+    exposes, not evidence of damage.
+    """
+    release_id = ctx.build.get("draft_release_id")
+    try:
+        if release_id is None:
+            release_id = publish.find_release_id(repo_slug, ctx.build["version"], logger=ctx.logger)
+        digests = publish.fetch_asset_digests(repo_slug, release_id, logger=ctx.logger)
+    except (publish.PublishError, ValueError, TypeError) as exc:
+        ctx.logger.warning("could not read the uploaded assets back to verify them (%s)", exc)
+        return
+
+    bad, unchecked = [], []
+    for _variant, _kind, path, want256, _want512 in _release_artifacts(ctx):
+        name = Path(path).name
+        want = want256 or _hash_file(path)[0]
+        if name not in digests:
+            bad.append(f"{name}: not on the draft")
+        elif not digests[name]:
+            unchecked.append(name)
+        elif digests[name].lower() != f"sha256:{want}":
+            bad.append(f"{name}: GitHub has {digests[name][:23]}..., local is sha256:{want[:16]}...")
+    if unchecked:
+        ctx.logger.warning("GitHub reported no digest for %s; those uploads are unverified", ", ".join(unchecked))
+    if bad:
+        raise OrchestratorError(
+            "uploaded assets do not match the local files: " + "; ".join(bad) +
+            ". The draft is still private. Delete it on GitHub, then run --resume to redo DRAFT.")
+    ctx.logger.info("uploaded assets match local sha256 (%d checked, %d unverified)",
+                    len(_release_artifacts(ctx)) - len(unchecked), len(unchecked))
+
+
 def phase_draft(ctx):
     """Create the GitHub draft release and ask for a decision. Writes NOTHING public.
 
@@ -1040,6 +1168,9 @@ def phase_draft(ctx):
     should exist before approval.
     """
     version = ctx.build["version"]
+
+    verify_artifacts_unchanged(ctx)
+    publish.check_remote_access(ctx.config["project"]["repo_dir"], logger=ctx.logger)
 
     # Upload order IS display order: GitHub returns release assets by asset id, i.e. the
     # order they were uploaded, and offers no way to reorder them afterwards short of
@@ -1076,6 +1207,8 @@ def phase_draft(ctx):
         ctx.build["draft_release_id"] = publish.find_release_id(repo_slug, version, logger=ctx.logger)
     except publish.PublishError as exc:
         ctx.logger.warning("could not record the draft's release id (%s); PUBLISH will look it up", exc)
+
+    verify_uploaded_assets(ctx, repo_slug)
 
     # Gate 2 is asked here but waited on in PUBLISH, and a --resume re-enters PUBLISH
     # without re-asking, so the moment of the ask has to outlive this phase.
@@ -1193,6 +1326,17 @@ def phase_publish(ctx):
     gate_hours = ctx.config["timeouts"]["gate_wait_hours"]
     max_snoozes = ctx.config["timeouts"].get("gate2_max_extensions", 7)
 
+    # A resume after a run that already published (it died in the bookkeeping that follows)
+    # must not ask again, re-commit or PATCH an immutable release: finish the bookkeeping only.
+    repo_slug = ctx.config["publish"]["repo_slug"]
+    if publish.release_is_public(repo_slug, version, ctx.build.get("draft_release_id"), logger=ctx.logger):
+        ctx.logger.warning("release %s is already public; skipping Gate 2 and the docs commit, "
+                           "finishing the bookkeeping only", version)
+        _record_vt_history(ctx)
+        notify.send_published(ctx.config, version, f"https://github.com/{repo_slug}/releases/tag/{version}")
+        ctx.logger.info("published %s", version)
+        return
+
     if ctx.gate2_preapproved:
         ctx.logger.warning("Gate 2 pre-approved on the command line (--publish-now), not waiting for a tap")
         outcome = "approved"
@@ -1221,6 +1365,14 @@ def phase_publish(ctx):
         publish.regenerate_patches_readme(repo_dir, ctx.source_dir, tag, branch, logger=ctx.logger)
         publish.sync_docs_files(repo_dir, ctx.source_dir, logger=ctx.logger)
         publish.sync_automation(repo_dir, common.AUTOMATION_DIR, logger=ctx.logger)
+        # What was just published, so the next release's draft can list the pipeline
+        # commits since this one (render.get_automation_changes). Carried to
+        # last_shipped when the checkpoint is retired.
+        head = _git(common.AUTOMATION_DIR, "rev-parse", "HEAD", timeout=30)
+        if head.returncode == 0:
+            ctx.build["automation_commit"] = head.stdout.strip()
+        else:
+            ctx.logger.warning("could not read the automation commit: %s", head.stderr.strip())
         publish.prepend_changelog(repo_dir, ctx.build["changelog_entry"], logger=ctx.logger)
         publish.commit_push_tag(repo_dir, version, logger=ctx.logger)
 
@@ -1229,6 +1381,7 @@ def phase_publish(ctx):
             discussion_category=ctx.config["publish"].get("discussion_category") or None,
             logger=ctx.logger,
         )
+        publish.verify_release_attestation(repo_slug, version, logger=ctx.logger)
         _record_vt_history(ctx)
         # NOT draft_url. A draft lives at /releases/tag/untagged-<hash>, and that URL dies
         # the moment it is published; the tag URL only starts resolving to the release at
@@ -1308,18 +1461,7 @@ def _triage_with_claude(ctx, phase_name, tail_text):
         f"In 2-3 sentences, give a build engineer your best diagnosis of the likely cause. "
         f"Do not invent specifics you cannot see in the log; characterize the failure honestly."
     )
-    try:
-        result = subprocess.run(
-            ["claude", "-p", prompt], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=120,
-        )
-        if result.returncode != 0:
-            ctx.logger.warning("claude -p triage failed: %s", result.stderr.strip())
-            return None
-        return result.stdout.strip()
-    except (subprocess.SubprocessError, OSError) as exc:
-        ctx.logger.warning("could not invoke claude -p for triage: %s", exc)
-        return None
+    return common.run_claude_p(prompt, "triage", logger=ctx.logger)
 
 
 def _handle_unknown_failure(ctx, phase_name, exc, log_path, tail_lines):
@@ -1355,6 +1497,7 @@ def _finish_build(ctx):
             "version": build.get("version"),
             "tag": build.get("tag"),
             "finished_at": datetime.now(timezone.utc).isoformat(),
+            "automation_commit": build.get("automation_commit"),
         }
         pending = ctx.state.get("pending_release")
         if pending and pending.get("version") == build.get("version"):

@@ -1,4 +1,4 @@
-From 4b4c1b9b11e2b349677eda41da8e97e67c9c1138 Mon Sep 17 00:00:00 2001
+From 4e4af6a536f6a477154f7e40583aee79ad3b7bca Mon Sep 17 00:00:00 2001
 From: Tim <107831991+SyntaxError-PEBKAC@users.noreply.github.com>
 Date: Wed, 29 Apr 2026 17:36:43 -0700
 Subject: [PATCH 03/23] ducksteps: WebExtension PGO training + profileserver

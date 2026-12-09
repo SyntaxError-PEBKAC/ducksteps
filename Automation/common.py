@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -313,3 +314,110 @@ class Lock:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.release()
+
+
+# --- Windows Credential Manager -------------------------------------------------------------
+# Secrets live here rather than in environment variables: a user-level variable is copied into
+# every process the orchestrator starts, which includes every `mach build` and the browser
+# under test. A credential is only read by name, by the code that needs it.
+_CRED_TYPE_GENERIC = 1
+_ERROR_NOT_FOUND = 1168
+
+
+class CredentialError(Exception):
+    pass
+
+
+class _CREDENTIALW(ctypes.Structure):
+    _fields_ = [
+        ("Flags", wintypes.DWORD), ("Type", wintypes.DWORD),
+        ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+        ("LastWritten", wintypes.FILETIME), ("CredentialBlobSize", wintypes.DWORD),
+        ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", wintypes.DWORD),
+        ("AttributeCount", wintypes.DWORD), ("Attributes", ctypes.c_void_p),
+        ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR),
+    ]
+
+
+def decode_credential_blob(raw: bytes) -> str:
+    """cmdkey stores the secret as UTF-16LE; other tools store UTF-8. An ASCII secret in
+    UTF-16LE has a zero in every odd byte, which UTF-8 text never does."""
+    if raw and len(raw) % 2 == 0 and not any(raw[1::2]):
+        return raw.decode("utf-16-le").strip()
+    return raw.decode("utf-8", errors="replace").strip()
+
+
+def read_credential(target: str) -> str | None:
+    """The generic credential stored under `target`, or None if there is none (or not Windows)."""
+    if os.name != "nt":
+        return None
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                 ctypes.POINTER(ctypes.POINTER(_CREDENTIALW))]
+    advapi.CredReadW.restype = wintypes.BOOL
+    advapi.CredFree.argtypes = [ctypes.c_void_p]
+    advapi.CredFree.restype = None
+    found = ctypes.POINTER(_CREDENTIALW)()
+    if not advapi.CredReadW(target, _CRED_TYPE_GENERIC, 0, ctypes.byref(found)):
+        error = ctypes.get_last_error()
+        if error == _ERROR_NOT_FOUND:
+            return None
+        raise CredentialError(
+            f"could not read credential {target!r} from Windows Credential Manager (error {error})")
+    try:
+        cred = found.contents
+        raw = bytes(cred.CredentialBlob[:cred.CredentialBlobSize]) if cred.CredentialBlobSize else b""
+    finally:
+        advapi.CredFree(found)
+    return decode_credential_blob(raw) or None
+
+
+# --- claude -p ------------------------------------------------------------------------------
+# Optional long-lived token for the headless runs, from `claude setup-token`. Without it the
+# CLI uses its interactive sign-in, which can expire between releases and only then fails -
+# 13 hours into a build, with nobody at the keyboard. Store it once, at a prompt:
+#     cmdkey /generic:ducksteps-claude /user:claude /pass
+CLAUDE_CREDENTIAL_TARGET = "ducksteps-claude"
+
+
+def run_claude_p(prompt: str, purpose: str, logger=None, timeout: int = 120) -> str | None:
+    """Run `claude -p prompt` and return its stdout, or None (logged) on any failure.
+
+    The CLI reports its own errors - an expired sign-in, a usage limit - on stdout, not
+    stderr, so a failure logs both. Logging stderr alone is why every failure before
+    153.9.0 was recorded as an empty message.
+    """
+    env = dict(os.environ)
+    # A run started from inside a Claude Code session inherits its marker.
+    env.pop("CLAUDECODE", None)
+    try:
+        token = read_credential(CLAUDE_CREDENTIAL_TARGET)
+    except CredentialError as exc:
+        token = None
+        if logger:
+            logger.warning("%s; falling back to the CLI's own sign-in", exc)
+    if token:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+
+    try:
+        result = subprocess.run(
+            ["claude", "-p", prompt], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
+            stdin=subprocess.DEVNULL, env=env,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        if logger:
+            logger.warning("could not invoke claude -p for %s: %s", purpose, exc)
+        return None
+
+    if result.returncode != 0:
+        if logger:
+            detail = " | ".join(t for t in (result.stdout.strip(), result.stderr.strip()) if t)
+            detail = detail[:500] or "no output"
+            hint = ""
+            if re.search(r"authenticat|oauth|log ?in|token", detail, re.IGNORECASE):
+                hint = (f" - sign in again with `claude auth login`, or store a long-lived token "
+                        f"under {CLAUDE_CREDENTIAL_TARGET!r} (see SCHEDULER.md)")
+            logger.warning("claude -p %s failed (exit %d): %s%s", purpose, result.returncode, detail, hint)
+        return None
+    return result.stdout.strip()

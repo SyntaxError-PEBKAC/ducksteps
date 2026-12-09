@@ -1,4 +1,4 @@
-From 9094e8715d940562e13e34215ce3f2e352c2c86a Mon Sep 17 00:00:00 2001
+From ebb2122a1d417228ee756e286f7b9f530e0fe8b8 Mon Sep 17 00:00:00 2001
 From: Tim <107831991+SyntaxError-PEBKAC@users.noreply.github.com>
 Date: Mon, 13 Apr 2026 15:39:23 -0700
 Subject: [PATCH 02/23] Custom PGO training: replace Mozilla default workload

@@ -1,4 +1,4 @@
-From 30e919c75b6509e76ab50d9658de6dc6a5538eb6 Mon Sep 17 00:00:00 2001
+From 41a7d28f5eb98abea75e16a841a2491b0ced5328 Mon Sep 17 00:00:00 2001
 From: Tim <107831991+SyntaxError-PEBKAC@users.noreply.github.com>
 Date: Wed, 29 Apr 2026 23:42:50 -0700
 Subject: [PATCH 05/23] Remove stale Marionette PGO script, superseded by
